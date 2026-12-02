@@ -1,0 +1,55 @@
+#!/bin/sh
+# WebKit media + libsoup public-suffix fixes for the pure-ALT AppImage.
+#
+# 1) GStreamer
+#    WebKit's WebProcess plays every voice note, video note and mini-app media
+#    element through GStreamer. Two things have to line up inside the sandbox:
+#      * the element set (coreelements, typefind, playback, demuxers, decoders);
+#      * the out-of-process gst-plugin-scanner, without which GStreamer 1.26
+#        cannot build a plugin registry at all and the WebProcess dies with
+#        "External plugin loader failed" followed by
+#        "can't find typefind element, decodebin will not work".
+#    Both are deployed by quick-sharun (DEPLOY_GSTREAMER_ALL=1) into
+#    $APPDIR/lib/gstreamer-1.0. Point GStreamer at exactly that directory:
+#    GST_PLUGIN_SYSTEM_PATH_1_0 replaces the compiled-in /usr/lib64 path, so
+#    host plugins built against a different GStreamer minor cannot be scanned
+#    into the same registry (they would only produce version-mismatch warnings
+#    and can make the registry rebuild fail).
+_gst_dir="$APPDIR/lib/gstreamer-1.0"
+if [ -d "$_gst_dir" ]; then
+	GST_PLUGIN_SYSTEM_PATH_1_0="$_gst_dir"
+	case ":${GST_PLUGIN_PATH:-}:" in
+		*":$_gst_dir:"*) ;;
+		*) GST_PLUGIN_PATH="$_gst_dir${GST_PLUGIN_PATH:+:$GST_PLUGIN_PATH}" ;;
+	esac
+	export GST_PLUGIN_SYSTEM_PATH_1_0 GST_PLUGIN_PATH
+
+	# GStreamer scans plugins out of process. sharun stores the real scanner in
+	# $APPDIR/shared/bin and leaves a symlink in the plugin directory, and the
+	# "shared/bin" fallback GStreamer 1.26 looks for is <plugin dir>/shared/bin,
+	# which does not exist here. Without this the scan fails with
+	#   External plugin loader failed ... GST_PLUGIN_SCANNER
+	# and GStreamer silently falls back to in-process scanning, which produced a
+	# half-built registry inside WebKit's WebProcess.
+	for _gst_scanner in "$APPDIR/shared/bin/gst-plugin-scanner" \
+			    "$_gst_dir/gst-plugin-scanner"; do
+		[ -x "$_gst_scanner" ] || continue
+		GST_PLUGIN_SCANNER="$_gst_scanner"
+		GST_PLUGIN_SCANNER_1_0="$_gst_scanner"
+		export GST_PLUGIN_SCANNER GST_PLUGIN_SCANNER_1_0
+		break
+	done
+
+	# A registry cached by a previous AppImage build may not know the elements
+	# that were just added; force a rebuild of it on launch.
+	GST_REGISTRY_UPDATE=1
+	export GST_REGISTRY_UPDATE
+fi
+
+# 2) libsoup soup-tld: ALT libpsl 0.21.5 has the public suffix list path
+#    /usr/share/publicsuffix/public_suffix_list.dafsa compiled in and ignores
+#    all env overrides. tools/patch_psl_path.py rewrites it to /tmp/tg-psl.dafsa;
+#    point that at the copy shipped inside the AppDir.
+if [ -f "$APPDIR/share/publicsuffix/public_suffix_list.dafsa" ]; then
+	LC_ALL=C ln -sfn "$APPDIR/share/publicsuffix/public_suffix_list.dafsa" /tmp/tg-psl.dafsa 2>/dev/null || :
+fi

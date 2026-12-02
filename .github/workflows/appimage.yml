@@ -1,0 +1,144 @@
+name: Telegram AppImage (aarch64)
+
+# Standalone AppImage build for aarch64 Linux, produced from ALT Linux p11
+# libraries with the WebKit2GTK-4.0 stack only.
+#
+# The pipeline asks the ALT mirror for the newest telegram-desktop first and
+# only builds when that version differs from the last released one, so a daily
+# schedule is enough -- a run does nothing on days without a new release.
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: false
+
+on:
+  # 03:40 UTC+8 == 19:40 UTC on the previous day.
+  schedule:
+    - cron: "40 19 * * *"
+  workflow_dispatch: {}
+
+permissions:
+  contents: write
+
+jobs:
+  check:
+    name: Check ALT Linux p11 for a new Telegram
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+      changed: ${{ steps.ver.outputs.changed }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Query the ALT mirror for the latest version
+        id: ver
+        run: sh ./tools/check-version.sh
+
+  build:
+    name: Build AppImage (aarch64)
+    needs: check
+    if: needs.check.outputs.changed == 'true' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install host build tools
+        run: |
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
+            zstd cpio file python3
+      - name: Pin detected version for this build
+        run: echo "${{ needs.check.outputs.version }}" > LATEST_VERSION
+      - name: Bootstrap ALT Linux p11 rootfs from the frozen snapshot
+        env:
+          # owner/repo hosting the frozen rootfs in Git LFS (repository variable).
+          SNAPSHOT_SOURCE: ${{ vars.SNAPSHOT_SOURCE }}
+        run: sudo env REPO_ROOT="$PWD" SNAPSHOT_SOURCE="$SNAPSHOT_SOURCE" sh ./get-dependencies.sh
+      - name: Build AppImage
+        run: |
+          sudo env REPO_ROOT="$PWD" ./tools/alt.sh /bin/sh -c 'export LC_ALL=C; /work/make-appimage.sh'
+      - name: Collect artifact from the chroot build dir
+        run: |
+          set -e
+          mkdir -p dist
+          sudo cp -f alt-rootfs/work/dist/*.AppImage* dist/ 2>/dev/null || {
+            echo "ERROR: no AppImage produced in chroot build dir" >&2
+            ls -la alt-rootfs/work/dist/ 2>/dev/null || true
+            exit 1
+          }
+          sudo chown -R "$(id -u):$(id -g)" dist
+      - name: Verify the GStreamer media stack inside the AppImage
+        # Guards the regression where the image shipped no libgstcoreelements.so
+        # and no gst-plugin-scanner, so WebKit could not play any voice or
+        # video note ("can't find typefind element, decodebin will not work").
+        run: ./tools/verify-appimage.sh dist/*.AppImage
+      - name: Verify the artifact
+        run: |
+          set -e
+          ls -lh dist/*.AppImage
+          file dist/*.AppImage
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: AppImage-aarch64
+          path: dist/*
+
+  release:
+    name: Publish release
+    needs: [check, build]
+    if: needs.check.outputs.changed == 'true' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: AppImage-aarch64
+          path: dist
+      - name: Verify the artifact is present
+        run: ls -lh dist/*.AppImage
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ needs.check.outputs.version }}
+        run: |
+          set -e
+          TAG="v${VERSION}"
+          BODY=$(printf '%s\n' \
+            "Telegram ${VERSION} for aarch64 Linux, built from ALT Linux p11 with WebKit2GTK-4.0." \
+            "" \
+            "**Run**" \
+            "  chmod +x Telegram-${VERSION}-anylinux-aarch64.AppImage" \
+            "  ./Telegram-${VERSION}-anylinux-aarch64.AppImage" \
+            "" \
+            "**What is in the image**" \
+            "- AppImage only: nothing is installed outside the image, no deb, no /opt payload." \
+            "- Complete GStreamer media stack (core elements, plugin scanner, good/ugly/libav decoders), so voice and video notes play." \
+            "- WebKit2GTK-4.0 only, no 4.1 / 6.0 ABI inside." \
+            "- Every shared library is the build rootfs copy, unmodified." \
+            "" \
+            "The AppImage carries this repository as its zsync update source, so a later \`--appimage-update\` picks up the next release." \
+            "" \
+            "---" \
+            "Built automatically from the ALT Linux p11 mirror; sources of the build scripts are in this repository.")
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG exists; refreshing assets"
+            gh release upload "$TAG" dist/*.AppImage dist/*.AppImage.zsync --clobber
+          else
+            gh release create "$TAG" dist/*.AppImage dist/*.AppImage.zsync \
+              --title "Telegram $VERSION (aarch64 AppImage)" \
+              --notes "$BODY"
+          fi
+      - name: Update LATEST_VERSION
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ needs.check.outputs.version }}
+        run: |
+          set -e
+          echo "$VERSION" > LATEST_VERSION
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add LATEST_VERSION
+          if git diff --cached --quiet; then
+            echo "LATEST_VERSION already current"
+          else
+            git commit -m "chore: update LATEST_VERSION to $VERSION"
+            git push origin HEAD:main
+          fi

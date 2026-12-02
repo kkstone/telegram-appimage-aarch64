@@ -1,0 +1,9 @@
+# local build state
+alt-rootfs/
+.cache-rpms/
+AppDir/
+dist/
+prune.log
+.verify/
+*.zsync
+assets/
