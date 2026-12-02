@@ -120,9 +120,9 @@ jobs:
             "Built automatically from the ALT Linux p11 mirror; sources of the build scripts are in this repository.")
           if gh release view "$TAG" >/dev/null 2>&1; then
             echo "Release $TAG exists; refreshing assets"
-            gh release upload "$TAG" dist/*.AppImage dist/*.AppImage.zsync --clobber
+            gh release upload "$TAG" dist/*.AppImage* --clobber
           else
-            gh release create "$TAG" dist/*.AppImage dist/*.AppImage.zsync \
+            gh release create "$TAG" dist/*.AppImage* \
               --title "Telegram $VERSION (aarch64 AppImage)" \
               --notes "$BODY"
           fi
